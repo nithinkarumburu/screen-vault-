@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Modal, Platform,
+  ActivityIndicator, Alert, AppState, FlatList, Image, KeyboardAvoidingView, Modal, Platform,
   Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View,
 } from 'react-native';
+import type { Session } from '@supabase/supabase-js';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
@@ -16,6 +17,8 @@ import {
   rowsToCandidates, sortItems, statusesForFormat, toCsv, uid, weightedPick, whyThisOne,
 } from './src/logic';
 import { enrichMatch, searchTitles } from './src/api';
+import { supabase } from './src/supabase';
+import { LibraryRow, Tombstone, itemToRow, mergeLibraries } from './src/sync';
 
 const C = {
   bg: '#0B0A08', panel: '#171410', panel2: '#1F1A13', border: '#3A2E1E',
@@ -25,6 +28,8 @@ const C = {
 const SERIF = Platform.select({ ios: 'Georgia', android: 'serif', default: 'serif' });
 const LIB_KEY = 'screen-vault-library-v1';
 const CACHE_KEY = 'screen-vault-lookup-cache-v1';
+const TOMB_KEY = 'screen-vault-tombstones-v1';
+const LAST_SYNC_KEY = 'screen-vault-last-sync-v1';
 const FORMAT_ICON: Record<Format, string> = {
   Movie: '🎬', Series: '📺', Anime: '✨', Book: '📖', Manga: '📚', Game: '🎮',
 };
@@ -118,6 +123,17 @@ export default function App() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('Sign in to sync across devices');
+  const libraryRef = useRef<TitleItem[]>([]);
+  const prevLibraryRef = useRef<TitleItem[] | null>(null);
+  const tombstonesRef = useRef<Tombstone[]>([]);
+  const sessionRef = useRef<Session | null>(null);
+  const syncingRef = useRef(false);
+  const syncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  libraryRef.current = library;
+  sessionRef.current = session;
 
   const showToast = useCallback((msg: string, undo?: () => void) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -130,6 +146,8 @@ export default function App() {
       try {
         const raw = await AsyncStorage.getItem(LIB_KEY);
         setLibrary(raw ? (JSON.parse(raw) as TitleItem[]) : seedLibrary());
+        const tombRaw = await AsyncStorage.getItem(TOMB_KEY);
+        if (tombRaw) tombstonesRef.current = JSON.parse(tombRaw) as Tombstone[];
       } catch {
         setLibrary(seedLibrary());
       }
@@ -141,6 +159,130 @@ export default function App() {
     if (loaded) AsyncStorage.setItem(LIB_KEY, JSON.stringify(library)).catch(() => {});
   }, [library, loaded]);
 
+  const persistTombstones = useCallback(() => {
+    AsyncStorage.setItem(TOMB_KEY, JSON.stringify(tombstonesRef.current)).catch(() => {});
+  }, []);
+
+  // Track deletes from every path (delete, demo removal, replace,
+  // import undo) so they can propagate as tombstones when signed in.
+  useEffect(() => {
+    if (!loaded) return;
+    const prev = prevLibraryRef.current;
+    prevLibraryRef.current = library;
+    if (!prev) return;
+    const nowIds = new Set(library.map((i) => i.id));
+    const prevIds = new Set(prev.map((i) => i.id));
+    let changed = false;
+    for (const item of prev) {
+      if (!nowIds.has(item.id) && !item.demo &&
+          !tombstonesRef.current.some((t) => t.item.id === item.id)) {
+        tombstonesRef.current = [...tombstonesRef.current,
+          { item, deletedAt: new Date().toISOString() }];
+        changed = true;
+      }
+    }
+    for (const item of library) {
+      if (!prevIds.has(item.id) &&
+          tombstonesRef.current.some((t) => t.item.id === item.id)) {
+        tombstonesRef.current = tombstonesRef.current.filter((t) => t.item.id !== item.id);
+        changed = true;
+      }
+    }
+    if (changed) persistTombstones();
+  }, [library, loaded, persistTombstones]);
+
+  const runSync = useCallback(async (announce = false) => {
+    const user = sessionRef.current?.user;
+    if (!user || syncingRef.current) return;
+    syncingRef.current = true;
+    setSyncStatus('Syncing…');
+    try {
+      const { data, error } = await supabase
+        .from('library_items')
+        .select('*')
+        .eq('user_id', user.id);
+      if (error) throw error;
+      const merged = mergeLibraries(
+        libraryRef.current, (data ?? []) as LibraryRow[], tombstonesRef.current);
+      tombstonesRef.current = merged.tombstones;
+      persistTombstones();
+      if (JSON.stringify(merged.library) !== JSON.stringify(libraryRef.current)) {
+        prevLibraryRef.current = merged.library;
+        setLibrary(merged.library);
+      }
+      // Push: every non-demo local title (first-login import included)
+      // plus pending delete tombstones. Upserts are idempotent.
+      const rows = [
+        ...merged.library.filter((i) => !i.demo).map((i) => itemToRow(i, user.id)),
+        ...merged.tombstones.map((t) => itemToRow(t.item, user.id, t.deletedAt)),
+      ];
+      if (rows.length > 0) {
+        const { error: pushError } = await supabase
+          .from('library_items')
+          .upsert(rows, { onConflict: 'user_id,client_id' });
+        if (pushError) throw pushError;
+      }
+      // Tombstones are now stored server-side; drop the local copies.
+      if (tombstonesRef.current.length > 0) {
+        tombstonesRef.current = [];
+        persistTombstones();
+      }
+      const when = new Date();
+      await AsyncStorage.setItem(LAST_SYNC_KEY, when.toISOString()).catch(() => {});
+      setSyncStatus(`Synced ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
+      if (announce) {
+        const n = merged.library.filter((i) => !i.demo).length;
+        showToast(`Signed in — ${plural(n, 'title')} synced to your account.`);
+      }
+    } catch {
+      // Offline or schema not set up yet: local library stays
+      // authoritative and the next trigger retries.
+      setSyncStatus('Not synced — will retry when you are back online');
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [persistTombstones, showToast]);
+
+  const scheduleSync = useCallback(() => {
+    if (!sessionRef.current) return;
+    if (syncTimer.current) clearTimeout(syncTimer.current);
+    syncTimer.current = setTimeout(() => { runSync(); }, 1500);
+  }, [runSync]);
+
+  // Debounced push after local edits while signed in.
+  useEffect(() => {
+    if (loaded && session) scheduleSync();
+  }, [library, loaded, session, scheduleSync]);
+
+  // Session restore + auth changes.
+  useEffect(() => {
+    supabase.auth.getSession()
+      .then(({ data }) => setSession(data.session))
+      .catch(() => {});
+    const { data: sub } = supabase.auth.onAuthStateChange((event, next) => {
+      setSession(next);
+      if (event === 'SIGNED_IN' && next) {
+        // Let state settle, then import/merge this device's library.
+        setTimeout(() => runSync(true), 300);
+      }
+      if (event === 'SIGNED_OUT') setSyncStatus('Sign in to sync across devices');
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [runSync]);
+
+  // Foreground: refresh the session and retry sync (covers reconnect).
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        supabase.auth.startAutoRefresh();
+        if (sessionRef.current) runSync();
+      } else {
+        supabase.auth.stopAutoRefresh();
+      }
+    });
+    return () => sub.remove();
+  }, [runSync]);
+
   const updateItem = useCallback((id: string, patch: Partial<TitleItem>) => {
     setLibrary((lib) => lib.map((i) => (i.id === id ? { ...i, ...patch, updatedAt: new Date().toISOString() } : i)));
   }, []);
@@ -149,7 +291,8 @@ export default function App() {
     setLibrary((lib) => lib.filter((i) => i.id !== item.id));
     setDetailsId(null);
     showToast(`Deleted “${item.title}”.`, () =>
-      setLibrary((lib) => (lib.some((i) => i.id === item.id) ? lib : [item, ...lib])));
+      setLibrary((lib) => (lib.some((i) => i.id === item.id) ? lib
+        : [{ ...item, updatedAt: new Date().toISOString() }, ...lib])));
   }, [showToast]);
 
   const genres = useMemo(
@@ -277,7 +420,14 @@ export default function App() {
               <Pressable style={styles.btn} onPress={() => setImportOpen(true)} accessibilityRole="button">
                 <Text style={styles.btnText}>⇪ Import names</Text>
               </Pressable>
+              <Pressable style={styles.btn} onPress={() => setAccountOpen(true)} accessibilityRole="button"
+                accessibilityLabel={session ? `Account, signed in as ${session.user.email ?? ''}` : 'Sign in to sync'}>
+                <Text style={styles.btnText}>{session ? '👤 Account' : '👤 Sign in to sync'}</Text>
+              </Pressable>
             </View>
+            <Text style={styles.syncLine} accessibilityLiveRegion="polite">
+              {session ? `${session.user.email ?? 'Signed in'} · ${syncStatus}` : syncStatus}
+            </Text>
             {hasDemo && (
               <Pressable style={styles.demoBar} accessibilityRole="button"
                 onPress={() => {
@@ -355,7 +505,7 @@ export default function App() {
         ListFooterComponent={
           <Text style={styles.footer}>
             SCREEN VAULT ✦ YOUR PERSONAL ARCHIVE{'\n'}
-            Your library is saved on this device. Export a backup from Import names to keep a copy.
+            Your library is saved on this device{session ? ' and synced to your account' : ''}. Export a backup from Import names to keep a copy.
           </Text>
         }
       />
@@ -386,6 +536,11 @@ export default function App() {
           onImport={(items) => setLibrary((lib) => [...items, ...lib])}
           onReplaceLibrary={(items) => setLibrary(items)}
           onUpdateItem={updateItem} />
+      )}
+      {accountOpen && (
+        <AccountModal session={session} syncStatus={syncStatus}
+          onClose={() => setAccountOpen(false)} showToast={showToast}
+          onSyncNow={() => runSync(true)} />
       )}
       {pickerOpen && (
         <PickerModal library={library} onClose={() => setPickerOpen(false)}
@@ -1142,6 +1297,169 @@ function ImportModal({ library, onClose, showToast, onImport, onReplaceLibrary, 
   );
 }
 
+
+// ---------------- Account (Supabase login + sync) ----------------
+function friendlyAuthError(message: string): string {
+  const m = message.toLowerCase();
+  if (m.includes('invalid login credentials')) return 'That email and password do not match an account. Check them, or create an account below.';
+  if (m.includes('email not confirmed')) return 'Your email is not confirmed yet. Open the confirmation link we emailed you, then sign in.';
+  if (m.includes('already registered') || m.includes('already exists')) return 'An account with this email already exists — sign in instead.';
+  if (m.includes('password') && (m.includes('least') || m.includes('weak') || m.includes('short'))) return 'Choose a longer password (at least 6 characters).';
+  if (m.includes('rate limit') || m.includes('too many')) return 'Too many attempts — wait a minute and try again.';
+  if (m.includes('network') || m.includes('fetch')) return 'No connection right now. Your library is safe on this device; try again when you are online.';
+  return message;
+}
+
+function AccountModal({ session, syncStatus, onClose, showToast, onSyncNow }: {
+  session: Session | null; syncStatus: string;
+  onClose: () => void; showToast: (msg: string) => void; onSyncNow: () => void;
+}) {
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const submit = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Enter a valid email address.'); return;
+    }
+    if (password.length < 6) {
+      setError('Choose a password of at least 6 characters.'); return;
+    }
+    setBusy(true); setError(''); setNotice('');
+    try {
+      if (mode === 'signup') {
+        const { data, error: err } = await supabase.auth.signUp({
+          email: cleanEmail, password,
+        });
+        if (err) throw err;
+        if (!data.session) {
+          setNotice('Account created. We emailed you a confirmation link — open it, then come back and sign in. Your library on this device will import into your account.');
+          setMode('signin');
+        } else {
+          showToast('Account created — syncing your library.');
+          onClose();
+        }
+      } else {
+        const { error: err } = await supabase.auth.signInWithPassword({
+          email: cleanEmail, password,
+        });
+        if (err) throw err;
+        onClose();
+      }
+    } catch (e) {
+      setError(friendlyAuthError(e instanceof Error ? e.message : 'Something went wrong. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetPassword = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) { setError('Type your email above first, then tap Forgot password.'); return; }
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const { error: err } = await supabase.auth.resetPasswordForEmail(cleanEmail);
+      if (err) throw err;
+      setNotice('Password reset email sent — check your inbox.');
+    } catch (e) {
+      setError(friendlyAuthError(e instanceof Error ? e.message : 'Could not send the reset email.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signOut = async () => {
+    setBusy(true);
+    try {
+      await supabase.auth.signOut();
+      showToast('Signed out. Your library stays on this device.');
+      onClose();
+    } catch {
+      setError('Could not sign out right now. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>👤 Account</Text>
+            <Pressable style={styles.smallBtn} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close account">
+              <Text style={styles.btnText}>✕ Close</Text>
+            </Pressable>
+          </View>
+
+          {session ? (
+            <View>
+              <Text style={styles.bodyText}>Signed in as {session.user.email}</Text>
+              <Text style={styles.mutedText}>
+                Your library syncs to your account, so it follows you across phone, laptop and web.
+                Demo titles stay on this device only.
+              </Text>
+              <Text style={styles.syncLine} accessibilityLiveRegion="polite">{syncStatus}</Text>
+              <Pressable style={[styles.btn, styles.btnGold]} onPress={onSyncNow} accessibilityRole="button">
+                <Text style={styles.btnGoldText}>↻ Sync now</Text>
+              </Pressable>
+              <Pressable style={[styles.btn, styles.btnDanger]} onPress={signOut} disabled={busy}
+                accessibilityRole="button" accessibilityLabel="Sign out">
+                <Text style={styles.btnDangerText}>{busy ? 'Signing out…' : 'Sign out'}</Text>
+              </Pressable>
+              <Text style={styles.mutedText}>
+                Signing out keeps everything on this device — nothing is deleted.
+              </Text>
+            </View>
+          ) : (
+            <View>
+              <Text style={styles.mutedText}>
+                Sign in to sync your library across devices. Screen Vault keeps working
+                fully on this device without an account — nothing is uploaded while you
+                are signed out. On first sign-in, the titles on this device import into
+                your account automatically (demo titles excluded).
+              </Text>
+              <LabelledChips label="Account" options={['Sign in', 'Create account']}
+                value={mode === 'signin' ? 'Sign in' : 'Create account'}
+                onChange={(v) => { setMode(v === 'Sign in' ? 'signin' : 'signup'); setError(''); setNotice(''); }} />
+              <Text style={styles.filterLabel}>Email</Text>
+              <TextInput style={styles.input} value={email} onChangeText={setEmail}
+                placeholder="you@example.com" placeholderTextColor={C.muted}
+                autoCapitalize="none" autoCorrect={false} keyboardType="email-address"
+                textContentType="emailAddress" accessibilityLabel="Email address" />
+              <Text style={styles.filterLabel}>Password</Text>
+              <TextInput style={styles.input} value={password} onChangeText={setPassword}
+                placeholder="At least 6 characters" placeholderTextColor={C.muted}
+                secureTextEntry autoCapitalize="none" autoCorrect={false}
+                textContentType={mode === 'signup' ? 'newPassword' : 'password'}
+                accessibilityLabel="Password" returnKeyType="go" onSubmitEditing={submit} />
+              {!!error && <Text style={styles.errorText} accessibilityLiveRegion="polite">{error}</Text>}
+              {!!notice && <Text style={styles.successText} accessibilityLiveRegion="polite">{notice}</Text>}
+              <Pressable style={[styles.btn, styles.btnGold]} onPress={submit} disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel={mode === 'signup' ? 'Create account' : 'Sign in'}>
+                <Text style={styles.btnGoldText}>
+                  {busy ? 'Please wait…' : mode === 'signup' ? 'Create account & sync' : 'Sign in & sync'}
+                </Text>
+              </Pressable>
+              {mode === 'signin' && (
+                <Pressable style={styles.btn} onPress={resetPassword} disabled={busy}
+                  accessibilityRole="button" accessibilityLabel="Forgot password">
+                  <Text style={styles.btnText}>Forgot password?</Text>
+                </Pressable>
+              )}
+            </View>
+          )}
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
 // ---------------- Watch-next picker ----------------
 function PickerModal({ library, onClose, onDetails, onStart }: {
   library: TitleItem[]; onClose: () => void;
@@ -1313,6 +1631,7 @@ const styles = StyleSheet.create({
     minHeight: 44, justifyContent: 'center', paddingHorizontal: 14, borderRadius: 999,
     borderWidth: 1, borderColor: C.border, backgroundColor: C.panel2,
   },
+  syncLine: { color: C.muted, fontSize: 12.5, marginBottom: 6 },
   demoBar: {
     borderWidth: 1, borderColor: C.gold, borderRadius: 14, padding: 12,
     backgroundColor: '#241B0D', marginBottom: 10, minHeight: 44, justifyContent: 'center',

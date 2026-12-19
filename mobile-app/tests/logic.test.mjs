@@ -4,6 +4,7 @@ import {
   parseDelimited, rowsToCandidates, classifyCandidates, mapStatus, mapFormat,
   googleSheetsCsvUrl, pickerPool, weightedPick, runtimeMinutes, plural, toCsv,
 } from '../src/logic.ts';
+import { itemToRow, rowToItem, mergeLibraries } from '../src/sync.ts';
 
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log(`ok - ${name}`); };
@@ -114,6 +115,64 @@ check('CSV export escapes values', () => {
     posterUrl: '', favourite: false, dateAdded: '2026-12-18T00:00:00Z',
   }]);
   assert.ok(csv.includes('"Hello, World"'));
+});
+
+
+const baseItem = {
+  id: 'a1', title: 'Dune', format: 'Movie', status: 'Completed', year: 2021,
+  personalRating: 9, communityRating: 8.2, genres: ['Sci-Fi'], platform: 'Max',
+  synopsis: 'Paul Atreides…', notes: 'IMAX', creator: 'Denis Villeneuve',
+  runtime: '2h 35m', progress: '', tags: ['favourite-film'], posterUrl: 'https://x/p.jpg',
+  source: 'Wikipedia', favourite: true, dateAdded: '2026-12-01T00:00:00Z',
+  dateFinished: '2026-12-02T00:00:00Z', updatedAt: '2026-12-02T00:00:00Z',
+};
+
+check('sync row mapping round-trips every field', () => {
+  const row = itemToRow(baseItem, 'user-1');
+  assert.equal(row.client_id, 'a1');
+  assert.equal(row.personal_rating, 9);
+  assert.equal(row.poster_url, 'https://x/p.jpg');
+  assert.equal(row.deleted_at, null);
+  const back = rowToItem(row);
+  assert.deepEqual(back, { ...baseItem, demo: undefined, dateStarted: undefined });
+});
+
+check('merge: remote newer wins, local newer kept, new remote added', () => {
+  const localNewer = { ...baseItem, notes: 'local edit', updatedAt: '2026-12-10T00:00:00Z' };
+  const remoteOlder = itemToRow({ ...baseItem, notes: 'remote old' }, 'user-1');
+  const remoteNew = itemToRow({ ...baseItem, id: 'b2', title: 'Frieren', format: 'Anime' }, 'user-1');
+  const out = mergeLibraries([localNewer], [remoteOlder, remoteNew], []);
+  assert.equal(out.library.find((i) => i.id === 'a1').notes, 'local edit');
+  assert.equal(out.addedFromRemote, 1);
+  assert.equal(out.library.length, 2);
+});
+
+check('merge: remote tombstone deletes, local edit after delete resurrects', () => {
+  const tombRow = itemToRow(baseItem, 'user-1', '2026-12-05T00:00:00Z');
+  const gone = mergeLibraries([baseItem], [tombRow], []);
+  assert.equal(gone.library.length, 0);
+  assert.equal(gone.removedByRemote, 1);
+  const edited = { ...baseItem, updatedAt: '2026-12-06T00:00:00Z' };
+  const kept = mergeLibraries([edited], [tombRow], []);
+  assert.equal(kept.library.length, 1);
+});
+
+check('merge: local tombstone newer than remote stays deleted and pushes', () => {
+  const remote = itemToRow(baseItem, 'user-1');
+  const out = mergeLibraries([], [remote],
+    [{ item: baseItem, deletedAt: '2026-12-09T00:00:00Z' }]);
+  assert.equal(out.library.length, 0);
+  assert.equal(out.tombstones.length, 1);
+});
+
+check('merge: same title from another device adopts remote id, demo untouched', () => {
+  const demo = { ...baseItem, id: 'demo1', title: 'Demo', demo: true };
+  const localCopy = { ...baseItem, id: 'local-x' };
+  const remote = itemToRow({ ...baseItem, id: 'remote-y' }, 'user-1');
+  const out = mergeLibraries([demo, localCopy], [remote], []);
+  assert.equal(out.library.length, 2);
+  assert.ok(out.library.some((i) => i.id === 'remote-y'));
+  assert.ok(out.library.some((i) => i.demo));
 });
 
 console.log(`\n${passed} tests passed`);
