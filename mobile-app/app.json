@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0B0A08",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "package": "com.screenvault.app",
+      "predictiveBackGestureEnabled": false
+    },
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "com.screenvault.app",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Screen Vault does not access your photo library."
+      },
+      "supportsTablet": true
+    },
+    "name": "Screen Vault",
+    "orientation": "portrait",
+    "plugins": [
+      "expo-document-picker",
+      "expo-file-system",
+      "expo-sharing",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/icon.png",
+          "imageWidth": 280,
+          "resizeMode": "contain",
+          "backgroundColor": "#0B0A08"
+        }
+      ]
+    ],
+    "scheme": "screenvault",
+    "slug": "screen-vault",
+    "userInterfaceStyle": "dark",
+    "version": "1.0.0",
+    "web": {
+      "favicon": "./assets/favicon.png"
+    }
+  }
+}
